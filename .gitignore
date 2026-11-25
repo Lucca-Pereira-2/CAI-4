@@ -1,0 +1,17 @@
+# Discos y máquinas virtuales (varios GB, no van al repo)
+/vms/
+/tools/kali/
+/tools/*.7z
+
+# Volcados de memoria (varios GB, no van al repo; solo el hash/evidencia sí)
+/analisis/*.raw
+/analisis/*.exe
+/analisis/windows_info.txt
+
+# Binarios de herramientas descargadas (reproducibles desde las URLs del runbook)
+/tools/winpmem_mini_x64_rc2.exe
+
+# Varios
+*.vdi
+*.vbox
+*.vbox-prev
