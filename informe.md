@@ -74,8 +74,12 @@ Metodología: análisis reproducible con **Volatility 3 (v2.28.2) + Capstone**, 
 
 - **Proceso sospechoso:** entre 116 procesos activos, `update.exe` (**PID 3260**), creado a las **16:39:49 UTC** — apenas 44 segundos antes de la captura de RAM (`winpmem_mini_x64_rc2.exe`, PID 4796, 16:40:33 UTC). Binario nativo de 64 bits (`Wow64 = False`).
 - **Sin ocultación a nivel de kernel:** `psscan` localiza los mismos 116 PIDs únicos que `pslist` (0 procesos ocultos, sin indicios de rootkit/DKOM).
-- **Ejecución manual:** la cadena `winlogon.exe (544) → userinit.exe (4376) → explorer.exe (4428) → update.exe (3260)` confirma lanzamiento interactivo desde el escritorio gráfico.
+- **Ejecución manual:** la cadena `winlogon.exe (544) -> userinit.exe (4376) -> explorer.exe (4428) -> update.exe (3260)` confirma lanzamiento interactivo desde el escritorio gráfico.
 - **Masquerading:** `cmdline` revela la ruta `C:\Users\Test\Desktop\update.exe` — un "actualizador" ejecutándose desde el Escritorio de un usuario en vez de `C:\Windows\` o `C:\Program Files\`, patrón típico de malware disfrazado.
+
+![Figura 1. Salida de windows.pslist y windows.psscan: detección de update.exe (PID 3260) y verificación de ausencia de procesos ocultos.](evidencia/img/B_p2_1_X21.png)
+
+![Figura 2. Salida de windows.pstree y windows.cmdline: ejecución interactiva de update.exe desde explorer.exe (PID 4428), con ruta anómala en el Escritorio.](evidencia/img/B_p2_2_X27.png)
 
 ### 6.2 Código inyectado en memoria (`malfind`)
 
@@ -83,11 +87,19 @@ Metodología: análisis reproducible con **Volatility 3 (v2.28.2) + Capstone**, 
 
 El desensamblado (Capstone) muestra el patrón clásico de *Reflective DLL Injection*: los propios bytes `MZ` se ejecutan como código x64 válido, seguido de un `call/pop/add/call` que calcula en tiempo de ejecución la dirección del cargador reflexivo de **Meterpreter x64** y lo despliega sin tocar el disco. Dentro del bloque inyectado se encontraron además cadenas de APIs ofensivas (`ImpersonateLoggedOnUser`, `OpenProcessToken`, `CreateNamedPipeW`, `WinHttpOpen`, `WS2_32.dll`), típicas de un agente de post-explotación.
 
+![Figura 3. Salida de windows.malfind --pid 3260 --dump: región privada RWX con cabecera MZ y desensamblado Capstone mostrando el cargador reflexivo de Meterpreter.](evidencia/img/B_p3_1_X36.png)
+
 **Extracción de artefactos:** `windows.memmap --pid 3260 --dump` y `windows.malfind --pid 3260 --dump` volcaron el proceso completo (`pid.3260.dmp`, ~472,7 MB) y la región inyectada (`pid.3260.vad.0x170000-0x1aefff.dmp`, 252 KB), cada uno con su SHA-256 registrado. Un `strings` sobre el volcado reveló en texto claro la configuración del C2: `tcp://192.168.56.102:4444`. `dlllist` confirma la carga de módulos de red y criptografía (`ws2_32.dll`, `WININET.dll`, `WINHTTP.dll`, `CRYPT32.dll`, `bcrypt.dll`) y `handles` confirma un socket TCP activo (`\Device\Afd\Endpoint`).
+
+![Figura 4. Extracción con windows.memmap, verificación SHA-256 y recuperación en texto claro de tcp://192.168.56.102:4444 mediante strings.](evidencia/img/B_p4_1_X42.png)
+
+![Figura 5. Librerías de red y criptografía cargadas (dlllist) y handles de socket/criptografía abiertos en el kernel (handles) por update.exe.](evidencia/img/B_p4_2_X46.png)
 
 ### 6.3 Red (`netscan`)
 
 De 46 entradas de red, 45 corresponden a servicios locales legítimos de Windows. **Existe una única conexión TCP saliente `ESTABLISHED`**: desde la víctima `192.168.56.101:49673` hacia el atacante `192.168.56.102:4444`, propiedad de `update.exe` (PID 3260), establecida a las **16:39:50 UTC** — 1 segundo después del lanzamiento del proceso.
+
+![Figura 6. Salida de windows.netscan: única conexión saliente ESTABLISHED del sistema, perteneciente a update.exe (PID 3260).](evidencia/img/B_p5_1_X52.png)
 
 ### 6.4 Cronología reconstruida
 
@@ -97,6 +109,8 @@ De 46 entradas de red, 45 corresponden a servicios locales legítimos de Windows
 | 16:39:49 | Ejecución de `update.exe` (PID 3260) desde el Escritorio | `pslist`, `psscan`, `cmdline` |
 | 16:39:50 | Apertura de la conexión saliente hacia el atacante e inyección de Meterpreter en RAM | `netscan`, `malfind`, `dlllist` |
 | 16:40:33 | Captura completa de la RAM con el ataque activo | `windows.info` |
+
+![Figura 7. Cronograma completo del compromiso reconstruido a partir de las evidencias de la Parte B.](evidencia/img/B_p6_1_X58.png)
 
 **Conclusión de la Parte B:** las cuatro fuentes de evidencia (procesos, código inyectado, artefactos extraídos y conexión de red) son consistentes entre sí y apuntan al mismo proceso, mismo PID y mismo intervalo de tiempo, confirmando la hipótesis: `update.exe` es el proceso malicioso, con Meterpreter inyectado en memoria sin tocar disco, y una conexión activa hacia `192.168.56.102:4444`.
 
@@ -133,7 +147,11 @@ Volatility **nunca recupera la contraseña en texto claro** a partir de un hash 
 hashcat.exe -m 1000 hash_victima.txt rockyou.txt
 ```
 
+![Figura 8. Inicialización de hashcat: detección de la GPU NVIDIA RTX 2060 y construcción de la caché del diccionario rockyou.txt (14.344.391 contraseñas).](evidencia/img/C_p3_1_X14.png)
+
 Resultado: `7ce21f17c0aee7fb9ceba532d0546ad6:1234` — recuperada en 0 segundos a ~74.745 kH/s. La cuenta `victima` usaba la contraseña **`1234`**, una de las más comunes, de ahí la velocidad casi instantánea del crackeo.
+
+![Figura 9. Resultado del ataque de diccionario: hash de victima crackeado a la contraseña 1234 en 0 segundos.](evidencia/img/C_p3_2_X17.png)
 
 **Límite clave:** el éxito depende por completo de que la contraseña esté en el diccionario usado; una contraseña robusta (larga, aleatoria) no se habría recuperado en un tiempo razonable con este método. El hash NTLM en sí mismo no revela la contraseña — solo permite *verificar* candidatas, no derivarla directamente.
 
