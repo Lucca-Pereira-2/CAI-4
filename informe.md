@@ -68,30 +68,109 @@ Esto confirma que la imagen corresponde a un **Windows 10 de 64 bits (build 1904
 
 ## 6. Caso práctico: procesos, código en memoria y red (Persona B)
 
-### 6.1 Procesos
-- `windows.pslist`, `windows.pstree`, `windows.psscan`, `windows.cmdline` — capturas + interpretación, identificación del proceso sospechoso.
+Metodología: análisis reproducible con **Volatility 3 (v2.28.2) + Capstone**, mediante un script (`analizar_parte_b.sh`) que ejecuta cada plugin sobre `memoria.raw` y guarda todas las salidas como evidencia.
 
-### 6.2 Código en memoria
-- `windows.malfind` — hallazgos, `windows.memmap --pid X --dump` del proceso sospechoso.
+### 6.1 Procesos (`pslist`, `psscan`, `pstree`, `cmdline`)
 
-### 6.3 Red
-- `windows.netscan` — IP, puerto y proceso de la conexión sospechosa.
+- **Proceso sospechoso:** entre 116 procesos activos, `update.exe` (**PID 3260**), creado a las **16:39:49 UTC** — apenas 44 segundos antes de la captura de RAM (`winpmem_mini_x64_rc2.exe`, PID 4796, 16:40:33 UTC). Binario nativo de 64 bits (`Wow64 = False`).
+- **Sin ocultación a nivel de kernel:** `psscan` localiza los mismos 116 PIDs únicos que `pslist` (0 procesos ocultos, sin indicios de rootkit/DKOM).
+- **Ejecución manual:** la cadena `winlogon.exe (544) → userinit.exe (4376) → explorer.exe (4428) → update.exe (3260)` confirma lanzamiento interactivo desde el escritorio gráfico.
+- **Masquerading:** `cmdline` revela la ruta `C:\Users\Test\Desktop\update.exe` — un "actualizador" ejecutándose desde el Escritorio de un usuario en vez de `C:\Windows\` o `C:\Program Files\`, patrón típico de malware disfrazado.
+
+### 6.2 Código inyectado en memoria (`malfind`)
+
+`windows.malfind` localiza regiones de memoria privada (sin archivo respaldado en disco) con permisos `PAGE_EXECUTE_READWRITE` (RWX), rasgo clásico de shellcode. El escaneo global detectó 17 regiones RWX en 5 procesos; tras descartar falsos positivos legítimos (Defender, SmartScreen, JIT de PowerShell/.NET), **solo `update.exe` (PID 3260)** presenta una región RWX con **cabecera MZ** (`0x170000–0x1aefff`, 252 KB) — un ejecutable completo cargado en memoria privada, no en disco.
+
+El desensamblado (Capstone) muestra el patrón clásico de *Reflective DLL Injection*: los propios bytes `MZ` se ejecutan como código x64 válido, seguido de un `call/pop/add/call` que calcula en tiempo de ejecución la dirección del cargador reflexivo de **Meterpreter x64** y lo despliega sin tocar el disco. Dentro del bloque inyectado se encontraron además cadenas de APIs ofensivas (`ImpersonateLoggedOnUser`, `OpenProcessToken`, `CreateNamedPipeW`, `WinHttpOpen`, `WS2_32.dll`), típicas de un agente de post-explotación.
+
+**Extracción de artefactos:** `windows.memmap --pid 3260 --dump` y `windows.malfind --pid 3260 --dump` volcaron el proceso completo (`pid.3260.dmp`, ~472,7 MB) y la región inyectada (`pid.3260.vad.0x170000-0x1aefff.dmp`, 252 KB), cada uno con su SHA-256 registrado. Un `strings` sobre el volcado reveló en texto claro la configuración del C2: `tcp://192.168.56.102:4444`. `dlllist` confirma la carga de módulos de red y criptografía (`ws2_32.dll`, `WININET.dll`, `WINHTTP.dll`, `CRYPT32.dll`, `bcrypt.dll`) y `handles` confirma un socket TCP activo (`\Device\Afd\Endpoint`).
+
+### 6.3 Red (`netscan`)
+
+De 46 entradas de red, 45 corresponden a servicios locales legítimos de Windows. **Existe una única conexión TCP saliente `ESTABLISHED`**: desde la víctima `192.168.56.101:49673` hacia el atacante `192.168.56.102:4444`, propiedad de `update.exe` (PID 3260), establecida a las **16:39:50 UTC** — 1 segundo después del lanzamiento del proceso.
+
+### 6.4 Cronología reconstruida
+
+| Hora (UTC) | Evento | Evidencia |
+|---|---|---|
+| 16:25:34 | Arranque de Windows, escritorio del usuario | `pstree` |
+| 16:39:49 | Ejecución de `update.exe` (PID 3260) desde el Escritorio | `pslist`, `psscan`, `cmdline` |
+| 16:39:50 | Apertura de la conexión saliente hacia el atacante e inyección de Meterpreter en RAM | `netscan`, `malfind`, `dlllist` |
+| 16:40:33 | Captura completa de la RAM con el ataque activo | `windows.info` |
+
+**Conclusión de la Parte B:** las cuatro fuentes de evidencia (procesos, código inyectado, artefactos extraídos y conexión de red) son consistentes entre sí y apuntan al mismo proceso, mismo PID y mismo intervalo de tiempo, confirmando la hipótesis: `update.exe` es el proceso malicioso, con Meterpreter inyectado en memoria sin tocar disco, y una conexión activa hacia `192.168.56.102:4444`.
 
 ## 7. Credenciales (Persona C)
 
-- `windows.hashdump`, `windows.lsadump`, `windows.cachedump` — capturas + interpretación.
-- Intento de crackeo del hash de la cuenta de prueba; límites (NTLM vs contraseña en claro).
+### 7.1 Hashes locales (`hashdump`)
+
+```
+python -m volatility3 -f memoria.raw windows.hashdump
+```
+
+| Usuario | RID | NT Hash |
+|---|---|---|
+| Administrador | 500 | `31d6cfe0d16ae931b73c59d7e0c089c0` |
+| Invitado | 501 | `31d6cfe0d16ae931b73c59d7e0c089c0` |
+| DefaultAccount | 503 | `31d6cfe0d16ae931b73c59d7e0c089c0` |
+| WDAGUtilityAccount | 504 | `f0a2a01fba82c6f884d1ecc9806bb15d` |
+| Test | 1001 | `7ce21f17c0aee7fb9ceba532d0546ad6` |
+| **victima** | **1002** | **`7ce21f17c0aee7fb9ceba532d0546ad6`** |
+
+El `lmhash` es idéntico en todas las cuentas (valor constante de "sin hash LM", deshabilitado por defecto en Windows 10). Las cuentas de sistema (Administrador, Invitado, DefaultAccount) comparten NT hash de contraseña vacía, comportamiento habitual al estar deshabilitadas. El hallazgo relevante: **`Test` y `victima` comparten el mismo NT hash**, es decir, la misma contraseña.
+
+### 7.2 Secretos LSA y credenciales cacheadas
+
+`windows.lsadump` extrajo dos secretos: `DefaultPassword` (a cero, sin autologon configurado) y `DPAPI_SYSTEM` (clave maestra interna de Windows para cifrado DPAPI, no es una credencial de usuario directa).
+
+`windows.cachedump` devolvió un resultado vacío — coherente con que el equipo no está integrado en un dominio Windows (Active Directory), ya que este plugin solo almacena credenciales cuando hay autenticación previa contra un controlador de dominio.
+
+### 7.3 Crackeo de la contraseña y límites (NTLM vs. contraseña en claro)
+
+Volatility **nunca recupera la contraseña en texto claro** a partir de un hash NTLM — el hash no es reversible matemáticamente. Para obtenerla hace falta un ataque de diccionario/fuerza bruta externo. Se usó **hashcat** (modo `-m 1000`, NTLM) con la wordlist pública `rockyou.txt` (14.344.391 contraseñas), acelerado por GPU (NVIDIA GeForce RTX 2060):
+
+```
+hashcat.exe -m 1000 hash_victima.txt rockyou.txt
+```
+
+Resultado: `7ce21f17c0aee7fb9ceba532d0546ad6:1234` — recuperada en 0 segundos a ~74.745 kH/s. La cuenta `victima` usaba la contraseña **`1234`**, una de las más comunes, de ahí la velocidad casi instantánea del crackeo.
+
+**Límite clave:** el éxito depende por completo de que la contraseña esté en el diccionario usado; una contraseña robusta (larga, aleatoria) no se habría recuperado en un tiempo razonable con este método. El hash NTLM en sí mismo no revela la contraseña — solo permite *verificar* candidatas, no derivarla directamente.
 
 ## 8. Conclusiones y limitaciones (Persona C)
 
-- Resumen de hallazgos frente a la hipótesis, limitaciones del laboratorio/metodología.
+### Conclusiones
+
+El análisis conjunto de la RAM capturada confirma íntegramente la hipótesis de partida:
+
+1. **Proceso malicioso:** `update.exe` (PID 3260), ejecutado manualmente desde el Escritorio, sin ocultación a nivel de kernel.
+2. **Código inyectado en memoria:** región RWX con cabecera MZ y cargador reflexivo de Meterpreter x64, desplegado sin escribirse en disco.
+3. **Conexión de salida:** única sesión TCP activa hacia `192.168.56.102:4444`, el equipo atacante.
+4. **Credenciales expuestas:** el hash NTLM de la cuenta `victima` se extrajo directamente de la RAM y se crackeó en segundos por tratarse de una contraseña débil (`1234`).
+
+Esto demuestra que un volcado de memoria RAM, sin necesidad de acceso al disco, contiene información suficiente para reconstruir el ataque completo y comprometer las credenciales del sistema cuando las contraseñas son débiles.
+
+### Limitaciones
+
+- El éxito del crackeo de contraseñas depende enteramente del diccionario empleado; una contraseña robusta no habría sido recuperada en un tiempo razonable.
+- `cachedump`/`lsadump` no aportan información relevante en equipos fuera de dominio o sin autologon, como el analizado.
+- Un volcado de RAM es una fotografía de un instante: credenciales o procesos ya finalizados antes de la captura no serían visibles.
+- El laboratorio es una simulación controlada (red aislada, ataque propio); un incidente real añadiría ruido, anti-forense y mayor volumen de procesos legítimos que dificultarían el triage.
 
 ## 9. Bibliografía (Persona C)
+
+- The Volatility Foundation — *Volatility 3 Documentation*. https://volatility3.readthedocs.io/
+- The Volatility Foundation — *Volatility 3 GitHub Repository*. https://github.com/volatilityfoundation/volatility3
+- Rapid7 — *Metasploit Framework Documentation*. https://docs.metasploit.com/
+- Offensive Security — *Kali Linux Documentation*. https://www.kali.org/docs/
+- Velocidex — *WinPmem*. https://github.com/Velocidex/WinPmem
+- hashcat — *hashcat Wiki*. https://hashcat.net/wiki/
+- MITRE ATT&CK — *T1055 Process Injection*, *T1003.002 OS Credential Dumping: Security Account Manager*. https://attack.mitre.org/
+- MemLabs — *Public memory forensics challenges (práctica previa)*. https://github.com/stuxnet999/MemLabs
 
 ---
 
 ## Anexos (no cuentan para el límite de páginas)
 
-- Salidas completas de comandos
-- Capturas adicionales
+- Salidas completas de comandos y capturas de terminal (ver `informeB.pdf`, `informeC.pdf` e `evidencia/windows_info.txt` para el detalle visual completo de cada plugin)
 - `cadena_custodia.md`
